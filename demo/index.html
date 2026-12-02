@@ -738,14 +738,14 @@ body.is-locked { overflow: hidden; }
       <form id="login-form" novalidate>
         <div class="mz-field">
           <label for="login-usuario">E-mail</label>
-          <input class="mz-input" type="email" id="login-usuario" value="dono@mazart.demo" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required />
+          <input class="mz-input" type="email" id="login-usuario" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required />
         </div>
         <div class="mz-field">
           <div class="mz-field__topo">
             <label for="login-senha">Senha</label>
             <button type="button" class="mz-link" data-painel="esqueci">Esqueci minha senha</button>
           </div>
-          <input class="mz-input" type="password" id="login-senha" value="demo1234" autocomplete="current-password" required />
+          <input class="mz-input" type="password" id="login-senha" autocomplete="current-password" required />
         </div>
         <button class="mz-btn mz-btn--primary mz-btn--block" type="submit" id="login-entrar">Entrar</button>
       </form>
@@ -821,7 +821,7 @@ body.is-locked { overflow: hidden; }
       <button type="button" class="mz-btn mz-btn--secondary mz-btn--block" data-painel="entrar">Voltar para o login</button>
     </div>
 
-    <p class="mz-login__hint" id="login-hint-demo">Demonstração: e-mail e senha já preenchidos. Na demonstração, os dados ficam só neste navegador.</p>
+    <p class="mz-login__hint" id="login-hint-demo">Demonstração: entre com o e-mail e a senha que você recebeu da equipe do MazFlow. Os dados de exemplo ficam só neste navegador.</p>
   </div>
 </div>
 
@@ -1456,17 +1456,19 @@ body.is-locked { overflow: hidden; }
     function save() { if (!remoto) persist(state); }
 
     function resetDemo() {
+      var sessaoAtual = state.sessao;
       try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
       state = criarSeed();
       recalcularOrcamentosSeed(state);
-      state.sessao.autenticado = true;
+      state.sessao = sessaoAtual;
       save();
     }
 
     /* --- sessão --- */
     function getSessao() { return state.sessao; }
-    function login(usuario, papel) {
-      state.sessao = { autenticado: true, usuario: usuario, papel: papel === "funcionario" ? "funcionario" : "administrador" };
+    // Demonstração: só depois de conferir e-mail e senha (auth.contaDemo).
+    function login(conta) {
+      state.sessao = { autenticado: true, usuario: conta.nome, email: conta.email, papel: conta.papel === "funcionario" ? "funcionario" : "administrador" };
       save();
     }
     // Com servidor: quem está logado vem da API (o cookie de sessão é httpOnly).
@@ -1988,7 +1990,6 @@ body.is-locked { overflow: hidden; }
                 (servidor.ativo() && store.isAdmin()
                   ? '<button type="button" class="mz-menu-item" data-route="usuarios">Usuários e acesso</button>'
                   : "") +
-                (servidor.ativo() ? "" : '<button type="button" class="mz-menu-item" id="mz-trocar-papel">Trocar de perfil (demonstração)</button>') +
                 (servidor.ativo() ? "" : '<button type="button" class="mz-menu-item" id="mz-reset-dropdown">↺ Resetar dados da demonstração</button>') +
                 '<button type="button" class="mz-menu-item mz-menu-item--danger" id="mz-logout-dropdown">Sair do sistema</button>' +
               "</div></div>" +
@@ -2009,14 +2010,6 @@ body.is-locked { overflow: hidden; }
           document.getElementById("mz-notif").classList.remove("open");
           router.goto(btn.getAttribute("data-rota"));
         });
-      });
-      var trocarPapel = document.getElementById("mz-trocar-papel");
-      if (trocarPapel) trocarPapel.addEventListener("click", function () {
-        document.getElementById("mz-user").classList.remove("open");
-        var novo = store.isAdmin() ? "funcionario" : "administrador";
-        store.login(store.getSessao().usuario, novo);
-        ui.toast("Perfil alterado para " + (novo === "administrador" ? "Administrador" : "Funcionário") + ".", "info");
-        router.show(router.current);
       });
       var resetMenu = document.getElementById("mz-reset-dropdown");
       if (resetMenu) resetMenu.addEventListener("click", function () {
@@ -2128,6 +2121,91 @@ body.is-locked { overflow: hidden; }
     var EMAIL_OK = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
     var tokenRedefinir = null;
 
+    /* --- Login da demonstração (página sem servidor, ex.: GitHub Pages) ---
+       Só entram as contas abaixo, com a senha certa. A senha não está no
+       código: guardamos só o hash PBKDF2-SHA256 (210 mil iterações) e o sal.
+       5 erros em 15 minutos bloqueiam o login neste navegador por 15 minutos.
+       Numa página estática não existe proteção total (quem lê o código pode
+       tentar adivinhar a senha fora do site): dados reais só no modo servidor. */
+    var CONTAS_DEMO = [
+      { email: "dono@mazart.demo", nome: "Dono", papel: "administrador", sal: "dd88aeb2dc5461d8f02d71b6a2bb8a5e", hash: "65aa7b832c784bec43a5d07358183c8219323f30a4166a46f97d4c59d0db4c35" },
+      { email: "funcionario@mazart.demo", nome: "Funcionário", papel: "funcionario", sal: "ebe550e0c7858f0566585052910a4be1", hash: "54eedcc475a1ee67d5548879fd4ad91d333aec55dbf21caddcb24e84787f289e" }
+    ];
+    var ITERACOES_DEMO = 210000;
+    var CHAVE_TENTATIVAS = "mazflow_demo_tentativas";
+    var MAX_FALHAS = 5;
+    var JANELA_MS = 15 * 60 * 1000;
+
+    function contaDemo(email) {
+      var e = String(email || "").trim().toLowerCase();
+      for (var i = 0; i < CONTAS_DEMO.length; i++) if (CONTAS_DEMO[i].email === e) return CONTAS_DEMO[i];
+      return null;
+    }
+    function hexParaBytes(hex) {
+      var b = new Uint8Array(hex.length / 2);
+      for (var i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+      return b;
+    }
+    function bytesParaHex(buf) {
+      return Array.prototype.map.call(new Uint8Array(buf), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
+    }
+    function iguaisTempoConstante(a, b) {
+      if (a.length !== b.length) return false;
+      var d = 0;
+      for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+      return d === 0;
+    }
+    // Sempre calcula um hash (mesmo para e-mail inexistente) para não revelar
+    // pelo tempo de resposta quais e-mails existem.
+    function conferirSenhaDemo(email, senha) {
+      var subtle = window.crypto && window.crypto.subtle;
+      if (!subtle || !window.TextEncoder) return Promise.reject(new Error("sem_crypto"));
+      var conta = contaDemo(email);
+      var alvo = conta || CONTAS_DEMO[0];
+      return subtle.importKey("raw", new TextEncoder().encode(senha), "PBKDF2", false, ["deriveBits"])
+        .then(function (chave) {
+          return subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: hexParaBytes(alvo.sal), iterations: ITERACOES_DEMO }, chave, 256);
+        })
+        .then(function (bits) {
+          var ok = iguaisTempoConstante(bytesParaHex(bits), alvo.hash);
+          return conta && ok ? conta : null;
+        });
+    }
+    function lerTentativas() {
+      try {
+        var t = JSON.parse(localStorage.getItem(CHAVE_TENTATIVAS) || "null");
+        if (t && Array.isArray(t.falhas)) return t;
+      } catch (e) { /* ignora */ }
+      return { falhas: [], bloqueadoAte: 0 };
+    }
+    function gravarTentativas(t) {
+      try { localStorage.setItem(CHAVE_TENTATIVAS, JSON.stringify(t)); } catch (e) { /* ignora */ }
+    }
+    function minutosBloqueio() {
+      var t = lerTentativas();
+      var resta = t.bloqueadoAte - Date.now();
+      return resta > 0 ? Math.ceil(resta / 60000) : 0;
+    }
+    function registrarFalha() {
+      var agora = Date.now();
+      var t = lerTentativas();
+      t.falhas = t.falhas.filter(function (x) { return agora - x < JANELA_MS; });
+      t.falhas.push(agora);
+      if (t.falhas.length >= MAX_FALHAS) { t.bloqueadoAte = agora + JANELA_MS; t.falhas = []; }
+      gravarTentativas(t);
+      return MAX_FALHAS - t.falhas.length;
+    }
+    function zerarTentativas() {
+      try { localStorage.removeItem(CHAVE_TENTATIVAS); } catch (e) { /* ignora */ }
+    }
+    // Sessão salva no navegador só vale se for de uma conta da demonstração
+    // (sessões antigas, de quando qualquer senha entrava, são descartadas).
+    function sessaoDemoValida() {
+      var s = store.getSessao();
+      var conta = s && s.autenticado ? contaDemo(s.email) : null;
+      return !!(conta && conta.papel === s.papel);
+    }
+
     function el(id) { return document.getElementById(id); }
 
     function painel(nome) {
@@ -2193,12 +2271,7 @@ body.is-locked { overflow: hidden; }
     }
 
     function prepararModo() {
-      var real = servidor.ativo();
-      el("login-hint-demo").hidden = real;
-      if (real) {
-        el("login-usuario").value = "";
-        el("login-senha").value = "";
-      }
+      el("login-hint-demo").hidden = servidor.ativo();
     }
 
     function ligarFormularios() {
@@ -2218,12 +2291,33 @@ body.is-locked { overflow: hidden; }
         if (!email || !senha) { ui.alerta("login-alert", "Informe e-mail e senha para entrar.", "error"); return; }
 
         if (!servidor.ativo()) {
-          if (senha.length < 4) { ui.alerta("login-alert", "A senha precisa ter pelo menos 4 caracteres.", "error"); return; }
-          var nome = email.split("@")[0];
-          store.login(nome, "administrador");
-          ui.limparAlerta("login-alert");
-          mostrarApp();
-          ui.toast("Bem-vindo, " + nome + "!", "info");
+          var bloq = minutosBloqueio();
+          if (bloq) {
+            ui.alerta("login-alert", "Muitas tentativas erradas. Tente de novo em " + bloq + (bloq === 1 ? " minuto." : " minutos."), "error");
+            return;
+          }
+          ocupado(form, true);
+          conferirSenhaDemo(email, senha).then(function (conta) {
+            ocupado(form, false);
+            if (!conta) {
+              var restam = registrarFalha();
+              var msg = "E-mail ou senha incorretos.";
+              if (minutosBloqueio()) msg = "Muitas tentativas erradas. O login foi bloqueado por 15 minutos.";
+              else if (restam <= 2) msg += " Restam " + restam + (restam === 1 ? " tentativa" : " tentativas") + " antes de um bloqueio temporário.";
+              ui.alerta("login-alert", msg, "error");
+              el("login-senha").value = "";
+              return;
+            }
+            zerarTentativas();
+            el("login-senha").value = "";
+            store.login(conta);
+            ui.limparAlerta("login-alert");
+            mostrarApp();
+            ui.toast("Bem-vindo, " + conta.nome + "!", "info");
+          }, function () {
+            ocupado(form, false);
+            ui.alerta("login-alert", "Este navegador não consegue conferir a senha com segurança. Abra o link em https ou use um navegador atualizado.", "error");
+          });
           return;
         }
         ocupado(form, true);
@@ -2337,7 +2431,9 @@ body.is-locked { overflow: hidden; }
         el("view-login").classList.remove("is-detectando");
         prepararModo();
         if (!real) {
-          if (store.getSessao().autenticado) mostrarApp(); else mostrarLogin();
+          if (sessaoDemoValida()) { mostrarApp(); return; }
+          if (store.getSessao().autenticado) store.logout();
+          mostrarLogin();
           return;
         }
         store.usarServidor(servidor.enfileirar);

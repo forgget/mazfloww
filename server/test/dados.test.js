@@ -80,28 +80,37 @@ test("validação de material", async () => {
   }
 });
 
-test("material usado em orçamento não pode ser apagado", async () => {
+// Fase 3 (RN10): com a exclusão lógica, material usado em orçamento pode ser
+// apagado — o orçamento continua mostrando o nome e o preço guardados.
+test("material usado em orçamento é apagado só logicamente", async () => {
   const dono = await criarDono(amb);
   const m = (await dono.post("/api/materiais", PAPEL)).json.material;
   await dono.post("/api/orcamentos", { nomeServico: "Catálogo", cliente: "Móveis Aurora", margem: 40, itens: [{ materialId: m.id, quantidade: 10 }] });
   const r = await dono.del(`/api/materiais/${m.id}`);
-  assert.equal(r.status, 409);
-  assert.equal(r.json.erro, "em_uso");
+  assert.equal(r.status, 200);
+  const linha = await amb.banco.primeira("SELECT excluido_em FROM materiais WHERE id = ?", [m.id]);
+  assert.ok(linha.excluido_em);
 });
 
 // -------------------------------------------------------- lançamentos ----
 
+// Fase 3 (RN08): funcionário registra; editar e apagar é do administrador.
 test("lançamento: criar, editar, apagar", async () => {
   const dono = await criarDono(amb);
   const func = await funcionarioLogado(dono);
   const c = await func.post("/api/lancamentos", LANC);
   assert.equal(c.status, 201);
-  assert.deepEqual({ ...c.json.lancamento, id: 0 }, { ...LANC, id: 0 });
+  const { atualizadoPor, atualizadoEm, ...campos } = c.json.lancamento;
+  assert.deepEqual({ ...campos, id: 0 }, { ...LANC, id: 0 });
+  assert.equal(atualizadoPor, "Funcionário");
+  assert.equal(typeof atualizadoEm, "string");
 
-  const e = await func.put(`/api/lancamentos/${c.json.lancamento.id}`, { ...LANC, valor: 450.5 });
+  assert.equal((await func.put(`/api/lancamentos/${c.json.lancamento.id}`, { ...LANC, valor: 450.5 })).status, 403);
+  const e = await dono.put(`/api/lancamentos/${c.json.lancamento.id}`, { ...LANC, valor: 450.5 });
   assert.equal(e.json.lancamento.valor, 450.5);
-  assert.equal((await func.del(`/api/lancamentos/${c.json.lancamento.id}`)).status, 200);
-  assert.equal((await func.del(`/api/lancamentos/${c.json.lancamento.id}`)).status, 404);
+  assert.equal((await func.del(`/api/lancamentos/${c.json.lancamento.id}`)).status, 403);
+  assert.equal((await dono.del(`/api/lancamentos/${c.json.lancamento.id}`)).status, 200);
+  assert.equal((await dono.del(`/api/lancamentos/${c.json.lancamento.id}`)).status, 404);
 });
 
 test("lançamento: recusa categoria, tipo, valor e data inválidos", async () => {
@@ -169,7 +178,7 @@ test("apagar o lançamento de uma conta paga reabre a conta", async () => {
 
 test("apagar conta paga apaga o lançamento dela", async () => {
   const dono = await criarDono(amb);
-  const conta = (await dono.post("/api/contas", { nome: "Água", valor: 95, vencimento: "2026-11-29" })).json.conta;
+  const conta = (await dono.post("/api/contas", { nome: "Água", valor: 95, vencimento: "2026-11-29", recorrente: false })).json.conta;
   await dono.post(`/api/contas/${conta.id}/pagar`, { data: "2026-11-17" });
   assert.equal((await dono.del(`/api/contas/${conta.id}`)).status, 200);
   const dados = (await dono.get("/api/dados")).json;
@@ -193,8 +202,10 @@ test("orçamento: o servidor recalcula o valor e ignora números do navegador", 
   assert.equal(r.json.orcamento.valorSugerido, 447.27);        // 246 ÷ 0,55
   assert.equal(r.json.orcamento.itens.length, 2);
   assert.equal((await dono.del(`/api/orcamentos/${r.json.orcamento.id}`)).status, 200);
+  // Fase 3 (RN10): exclusão lógica — some da página, mas os itens ficam guardados.
+  assert.equal((await dono.get("/api/dados")).json.orcamentos.length, 0);
   const itens = await amb.banco.primeira("SELECT COUNT(*) AS n FROM orcamento_itens");
-  assert.equal(Number(itens.n), 0);
+  assert.equal(Number(itens.n), 2);
 });
 
 test("orçamento: material inexistente ou sem itens é recusado", async () => {
@@ -213,7 +224,7 @@ test("GET /api/dados devolve tudo no formato da página, com 5 meses de históri
   const dono = await criarDono(amb);
   await dono.post("/api/lancamentos", LANC);
   const d = (await dono.get("/api/dados")).json;
-  assert.deepEqual(Object.keys(d).sort(), ["contasFixas", "historicoFluxo", "lancamentos", "materiais", "orcamentos"]);
+  assert.deepEqual(Object.keys(d).sort(), ["config", "contasFixas", "historicoFluxo", "lancamentos", "materiais", "orcamentos"]);
   assert.equal(d.historicoFluxo.length, 5);
   assert.equal(typeof d.lancamentos[0].valor, "number");
 });
@@ -231,14 +242,16 @@ test("toda alteração fica na auditoria com quem fez e de qual IP", async () =>
   const dono = await criarDono(amb);
   const func = await funcionarioLogado(dono);
   const l = (await func.post("/api/lancamentos", LANC)).json.lancamento;
-  await func.put(`/api/lancamentos/${l.id}`, { ...LANC, valor: 99 });
-  await func.del(`/api/lancamentos/${l.id}`);
+  // Fase 3: editar e apagar lançamento é só do administrador.
+  await dono.put(`/api/lancamentos/${l.id}`, { ...LANC, valor: 99 });
+  await dono.del(`/api/lancamentos/${l.id}`);
 
   const linhas = await amb.banco.consulta(
     "SELECT a.acao, a.entidade, a.ip, u.email, a.detalhes FROM auditoria a JOIN usuarios u ON u.id = a.usuario_id WHERE a.entidade = 'lancamento' ORDER BY a.id"
   );
   assert.deepEqual(linhas.map((x) => x.acao), ["criar", "editar", "apagar"]);
-  assert.ok(linhas.every((x) => x.ip === "10.2.2.2" && x.email === "func@grafica.test"));
+  assert.ok(linhas[0].ip === "10.2.2.2" && linhas[0].email === "func@grafica.test");
+  assert.ok(linhas.slice(1).every((x) => x.ip === "10.9.9.9" && x.email === "dono@grafica.test"));
   const editar = typeof linhas[1].detalhes === "string" ? JSON.parse(linhas[1].detalhes) : linhas[1].detalhes;
   assert.equal(editar.antes.valor, 420);
   assert.equal(editar.depois.valor, 99);

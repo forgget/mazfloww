@@ -11,7 +11,9 @@
 --
 -- Contam como falha só os motivos suspeitos: senha errada, e-mail inexistente,
 -- e token de redefinição inválido. Conta pendente
--- com senha certa NÃO conta.
+-- com senha certa NÃO conta. Errar a "senha atual" ao trocar a própria senha
+-- (POST /api/auth/senha) é gravado como 'senha_incorreta' e conta igual a um
+-- login errado.
 --
 -- Um login certo zera a contagem de falhas do IP (todos da gráfica costumam sair
 -- pelo mesmo IP). Bloqueios liberados pelo dono não contam para a escala.
@@ -22,6 +24,8 @@ USE mazflow;
 
 -- -----------------------------------------------------------------------------
 -- Sessões: o cookie leva um token aleatório; aqui fica só o SHA-256 dele.
+-- Valem no máximo 7 dias (expira_em) e caem após 30 min sem uso (RNF05):
+-- cada requisição renova `ultimo_uso_em` (no máximo 1 gravação por minuto).
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sessoes (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -30,6 +34,7 @@ CREATE TABLE IF NOT EXISTS sessoes (
   ip            VARCHAR(45)     NOT NULL,
   user_agent    VARCHAR(255)    NULL,
   criado_em     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ultimo_uso_em DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'última requisição (inatividade)',
   expira_em     DATETIME        NOT NULL,
   encerrada_em  DATETIME        NULL,
   PRIMARY KEY (id),
@@ -38,8 +43,15 @@ CREATE TABLE IF NOT EXISTS sessoes (
   CONSTRAINT fk_sessoes_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios (id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- Bancos criados antes da Fase 3 ganham a coluna nova (não apaga nada).
+CALL sp_migrar_coluna('sessoes', 'ultimo_uso_em',
+  'ALTER TABLE sessoes ADD COLUMN ultimo_uso_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER criado_em',
+  NULL);
+
 -- -----------------------------------------------------------------------------
--- Recuperação de senha: link de uso único, válido por 30 minutos.
+-- Recuperação de senha: link de uso único, válido por 30 minutos ("esqueci a
+-- senha"). Os links enviados pelo administrador (conta nova ou "redefinir
+-- senha" na tela de usuários) usam a mesma tabela e valem 24 horas.
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS redefinicoes_senha (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -246,7 +258,8 @@ CREATE PROCEDURE sp_limpar_registros()
   MODIFIES SQL DATA
 BEGIN
   DELETE FROM tentativas_login   WHERE criado_em < NOW() - INTERVAL 30 DAY;
-  DELETE FROM sessoes            WHERE expira_em < NOW() - INTERVAL 30 DAY;
+  DELETE FROM sessoes            WHERE expira_em < NOW() - INTERVAL 30 DAY
+                                    OR ultimo_uso_em < NOW() - INTERVAL 1 DAY;
   DELETE FROM redefinicoes_senha WHERE expira_em < NOW() - INTERVAL 30 DAY;
 END $$
 

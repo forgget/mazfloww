@@ -39,6 +39,13 @@ export function opcao(valor, campo, rotulo, opcoes) {
   return valor;
 }
 
+// Sim/não. Sem valor (undefined/null), usa o padrão. Aceita só true ou false.
+export function booleano(valor, campo, rotulo, { padrao } = {}) {
+  if ((valor === undefined || valor === null) && padrao !== undefined) return padrao;
+  if (valor === true || valor === false) return valor;
+  throw new ErroValidacao(campo, `${rotulo}: informe sim ou não.`);
+}
+
 export function id(valor) {
   const n = Number(valor);
   if (!Number.isInteger(n) || n <= 0 || n > 4294967295) throw new ErroValidacao("id", "Registro inválido.");

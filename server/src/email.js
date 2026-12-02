@@ -78,6 +78,35 @@ export function criarEmail(config) {
       });
     },
 
+    // Conta criada pelo administrador: a pessoa cria a própria senha pelo link.
+    contaCriada(usuario, url, criadaPor) {
+      return enviar({
+        para: usuario.email,
+        assunto: "Sua conta no MazFlow foi criada",
+        titulo: "Crie sua senha",
+        paragrafos: [
+          `Olá, ${usuario.nome}. ${criadaPor ? criadaPor + " criou" : "O administrador criou"} uma conta para você no MazFlow, o sistema financeiro da Gráfica Mazart, como ${usuario.papel === "administrador" ? "administrador" : "funcionário"}.`,
+          `Para começar, crie a sua senha pelo botão abaixo. O link vale por ${config.linkAdministradorHoras} horas e só pode ser usado uma vez.`,
+          "Se você não esperava este e-mail, ignore-o."
+        ],
+        botao: { texto: "Criar minha senha", url }
+      });
+    },
+
+    // Administrador pediu para a pessoa trocar a senha (as sessões dela caíram).
+    redefinicaoPeloAdministrador(usuario, url) {
+      return enviar({
+        para: usuario.email,
+        assunto: "Crie uma nova senha para o MazFlow",
+        titulo: "Nova senha",
+        paragrafos: [
+          `Olá, ${usuario.nome}. O administrador do MazFlow pediu que você crie uma nova senha. Por segurança, você foi desconectado dos aparelhos onde estava conectado.`,
+          `O link vale por ${config.linkAdministradorHoras} horas e só pode ser usado uma vez.`
+        ],
+        botao: { texto: "Criar nova senha", url }
+      });
+    },
+
     contaAprovada(usuario) {
       return enviar({
         para: usuario.email,

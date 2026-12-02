@@ -3,6 +3,9 @@
 // Pode rodar quantas vezes quiser: não apaga dados e NÃO insere os dados de
 // exemplo dos arquivos .sql (os INSERT/UPDATE de fora das procedures são
 // ignorados — o banco de produção começa vazio).
+// Colunas novas em tabelas que já existem entram pela procedure
+// sp_migrar_coluna (01_usuarios.sql), que confere information_schema antes do
+// ALTER TABLE — o MySQL 8 não tem "ADD COLUMN IF NOT EXISTS".
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
@@ -18,7 +21,8 @@ export const ARQUIVOS = [
   "05_orcamentos.sql",
   "06_fluxo_caixa.sql",
   "07_acesso.sql",
-  "08_auditoria.sql"
+  "08_auditoria.sql",
+  "09_configuracoes.sql"
 ];
 
 const SO_DADOS_DE_EXEMPLO = /^(INSERT|UPDATE)\b/i;

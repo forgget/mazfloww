@@ -1,6 +1,6 @@
 // npm run db:juntar
 // Gera database/mazflow.sql (arquivo único para o MySQL Workbench) juntando
-// os arquivos numerados 00..08. Edite os numerados e rode este script.
+// os arquivos numerados 00..09. Edite os numerados e rode este script.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

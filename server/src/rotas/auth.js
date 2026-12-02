@@ -1,18 +1,25 @@
 // Rotas de autenticação: cadastro, login, sair, recuperar senha.
 import { Router } from "express";
 import {
-  gerarHashSenha, conferirSenha, gastarTempoDeSenha, gerarToken, hashToken,
+  gerarHashSenha, conferirSenha, gastarTempoDeSenha, hashToken,
   SENHA_MINIMA, SENHA_MAXIMA
 } from "../seguranca.js";
 import { ipDaRequisicao } from "../acesso.js";
+import { auditar } from "../auditoria.js";
+import { recusarSemSessao } from "../permissoes.js";
 
-const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]{1,64}@[^\s@<>()[\]\\,;:"]{1,180}\.[a-z]{2,24}$/i;
+// Contas criadas pelo administrador começam sem senha utilizável: este valor
+// não é um hash scrypt, então nenhuma senha confere com ele. A pessoa cria a
+// senha pelo link enviado por e-mail.
+export const SEM_SENHA = "!sem-senha";
+
+export const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]{1,64}@[^\s@<>()[\]\\,;:"]{1,180}\.[a-z]{2,24}$/i;
 
 export function normalizarEmail(v) {
   return typeof v === "string" ? v.trim().toLowerCase() : "";
 }
 
-function senhaValida(senha) {
+export function senhaValida(senha) {
   return typeof senha === "string" && senha.length >= SENHA_MINIMA && senha.length <= SENHA_MAXIMA;
 }
 
@@ -73,6 +80,16 @@ export function rotasAuth({ banco, config, acesso, email }) {
     return res.status(401).json({ erro: "credenciais", mensagem, tentativasRestantes: registro.restantes });
   }
 
+  // Confere a senha. Conta ainda sem senha (criada pelo administrador) gasta o
+  // mesmo tempo de uma conferência normal, para não se diferenciar pela demora.
+  async function senhaConfere(senha, guardado) {
+    if (typeof guardado !== "string" || !guardado.startsWith("scrypt$")) {
+      await gastarTempoDeSenha(senha);
+      return false;
+    }
+    return conferirSenha(senha, guardado);
+  }
+
   // Conta encontrada e senha certa: decide pelo status.
   async function concluirLogin(req, res, usuario) {
     const ip = ipDaRequisicao(req);
@@ -107,7 +124,7 @@ export function rotasAuth({ banco, config, acesso, email }) {
   // GET /api/auth/eu — quem está logado
   // ---------------------------------------------------------------------------
   r.get("/eu", (req, res) => {
-    if (!req.usuario) return res.status(401).json({ erro: "sem_sessao" });
+    if (!req.usuario) return recusarSemSessao(req, res);
     res.json({ usuario: usuarioPublico(req.usuario) });
   });
 
@@ -175,7 +192,7 @@ export function rotasAuth({ banco, config, acesso, email }) {
       const reg = await acesso.registrar(ip, emailLogin, false, "email_inexistente");
       return responderFalha(res, reg, "E-mail ou senha incorretos.");
     }
-    if (!(await conferirSenha(senha, usuario.senha_hash))) {
+    if (!(await senhaConfere(senha, usuario.senha_hash))) {
       const reg = await acesso.registrar(ip, emailLogin, false, "senha_incorreta");
       return responderFalha(res, reg, "E-mail ou senha incorretos.");
     }
@@ -210,13 +227,7 @@ export function rotasAuth({ banco, config, acesso, email }) {
 
     const usuario = await banco.primeira("SELECT id, nome, email FROM usuarios WHERE email = ? AND status = 'ativo'", [emailPedido]);
     if (usuario) {
-      const token = gerarToken();
-      await banco.consulta("UPDATE redefinicoes_senha SET usado_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL", [usuario.id]);
-      await banco.consulta(
-        "INSERT INTO redefinicoes_senha (usuario_id, token_hash, ip, expira_em) VALUES (?, ?, ?, NOW() + INTERVAL ? MINUTE)",
-        [usuario.id, hashToken(token), ip, config.redefinicaoMinutos]
-      );
-      const url = `${config.appUrl}/?redefinir=${encodeURIComponent(token)}`;
+      const url = await acesso.criarLinkDeSenha(banco, usuario.id, ip, config.redefinicaoMinutos);
       email.redefinirSenha(usuario, url).catch((e) => console.error("Falha ao enviar e-mail de redefinição:", e.message));
     }
     res.json(RESPOSTA_ESQUECI);
@@ -255,6 +266,50 @@ export function rotasAuth({ banco, config, acesso, email }) {
     await acesso.encerrarTodasAsSessoes(pedido.usuario_id);
     await acesso.registrar(ip, pedido.email, true, "senha_redefinida");
     res.json({ ok: true, mensagem: "Senha alterada. Entre com a nova senha." });
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /api/auth/senha — { senhaAtual, novaSenha } — trocar a própria senha
+  //
+  // Senha atual errada responde 400 (e não 401: a página trata 401 como sessão
+  // perdida) e conta como tentativa errada de login para o bloqueio do IP
+  // (motivo 'senha_incorreta' em sp_registrar_tentativa). Deu certo: as OUTRAS
+  // sessões da pessoa são encerradas e a atual continua.
+  // ---------------------------------------------------------------------------
+  r.post("/senha", async (req, res) => {
+    if (!req.usuario) return recusarSemSessao(req, res);
+    const ip = ipDaRequisicao(req);
+    const senhaAtual = req.body?.senhaAtual;
+    const novaSenha = req.body?.novaSenha;
+
+    if (!senhaValida(novaSenha)) {
+      return res.status(400).json({ erro: "senha_fraca", mensagem: `A nova senha precisa ter de ${SENHA_MINIMA} a ${SENHA_MAXIMA} caracteres.` });
+    }
+    if (typeof senhaAtual !== "string" || !senhaAtual || senhaAtual.length > SENHA_MAXIMA) {
+      return res.status(400).json({ erro: "senha_atual", mensagem: "A senha atual não confere." });
+    }
+    if (await barrarSeBloqueado(req, res, req.usuario.email)) return;
+
+    const guardado = await banco.primeira("SELECT senha_hash FROM usuarios WHERE id = ?", [req.usuario.id]);
+    if (!(await senhaConfere(senhaAtual, guardado?.senha_hash))) {
+      const reg = await acesso.registrar(ip, req.usuario.email, false, "senha_incorreta");
+      if (reg.resultado !== "ok") return responderFalha(res, reg, "");
+      return res.status(400).json({ erro: "senha_atual", mensagem: "A senha atual não confere.", tentativasRestantes: reg.restantes });
+    }
+
+    const novoHash = await gerarHashSenha(novaSenha);
+    await banco.transacao(async (t) => {
+      await t.consulta("UPDATE usuarios SET senha_hash = ? WHERE id = ?", [novoHash, req.usuario.id]);
+      // Links de redefinição pendentes deixam de valer.
+      await t.consulta("UPDATE redefinicoes_senha SET usado_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL", [req.usuario.id]);
+      await t.consulta(
+        "UPDATE sessoes SET encerrada_em = NOW() WHERE usuario_id = ? AND id <> ? AND encerrada_em IS NULL",
+        [req.usuario.id, req.usuario.sessao_id]
+      );
+      await auditar(t, req, "trocar_senha", "usuario", req.usuario.id, null);
+    });
+    await acesso.registrar(ip, req.usuario.email, true, "senha_trocada");
+    res.json({ mensagem: "Senha alterada. Se a sua conta estava aberta em outro aparelho, ele foi desconectado." });
   });
 
   return r;

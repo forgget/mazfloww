@@ -3,7 +3,7 @@
 -- Arquivo único: estrutura + dados de exemplo (os mesmos do protótipo).
 --
 -- GERADO AUTOMATICAMENTE por server/scripts/juntar-sql.js a partir de
--- 00_banco.sql, 01_usuarios.sql, 02_materiais.sql, 03_lancamentos.sql, 04_contas_fixas.sql, 05_orcamentos.sql, 06_fluxo_caixa.sql, 07_acesso.sql, 08_auditoria.sql.
+-- 00_banco.sql, 01_usuarios.sql, 02_materiais.sql, 03_lancamentos.sql, 04_contas_fixas.sql, 05_orcamentos.sql, 06_fluxo_caixa.sql, 07_acesso.sql, 08_auditoria.sql, 09_configuracoes.sql.
 -- Não edite à mão: altere os arquivos numerados e rode "npm run db:juntar".
 --
 -- Como usar no MySQL Workbench: abra este arquivo e execute tudo
@@ -45,8 +45,51 @@ CREATE TABLE IF NOT EXISTS usuarios (
   CONSTRAINT fk_usuarios_aprovador FOREIGN KEY (aprovado_por) REFERENCES usuarios (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
+-- -----------------------------------------------------------------------------
+-- Ferramenta de migração (usada pelos arquivos 02 a 09).
+--
+-- O MySQL 8 não tem "ADD COLUMN IF NOT EXISTS". Esta procedure confere em
+-- information_schema se a coluna já existe; se não existir, roda o ALTER TABLE
+-- informado e, se houver, um comando seguinte (ex.: preencher a coluna nova).
+-- Assim "npm run db:migrar" atualiza bancos antigos sem apagar nada e pode
+-- rodar quantas vezes quiser.
+-- -----------------------------------------------------------------------------
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS sp_migrar_coluna $$
+CREATE PROCEDURE sp_migrar_coluna(
+  IN p_tabela    VARCHAR(64),
+  IN p_coluna    VARCHAR(64),
+  IN p_alteracao TEXT,
+  IN p_depois    TEXT
+)
+  MODIFIES SQL DATA
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS
+                  WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = p_tabela
+                    AND COLUMN_NAME = p_coluna) THEN
+    SET @mz_sql = p_alteracao;
+    PREPARE mz_cmd FROM @mz_sql;
+    EXECUTE mz_cmd;
+    DEALLOCATE PREPARE mz_cmd;
+    IF p_depois IS NOT NULL THEN
+      SET @mz_sql = p_depois;
+      PREPARE mz_cmd FROM @mz_sql;
+      EXECUTE mz_cmd;
+      DEALLOCATE PREPARE mz_cmd;
+    END IF;
+  END IF;
+END $$
+
+DELIMITER ;
+
 -- =============================================================================
 -- MazFlow · 02 · Materiais (estoque)
+--
+-- Exclusão lógica (RN10): "apagar" um material só preenche `excluido_em`.
+-- Ele some das telas, mas continua no banco para os orçamentos antigos
+-- mostrarem o nome dele.
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS materiais (
@@ -58,11 +101,22 @@ CREATE TABLE IF NOT EXISTS materiais (
   estoque_minimo      DECIMAL(10,2)  NOT NULL DEFAULT 0,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  excluido_em         DATETIME       NULL COMMENT 'exclusão lógica: preenchido = apagado',
   PRIMARY KEY (id),
+  CONSTRAINT fk_materiais_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_materiais_preco   CHECK (preco_unitario >= 0),
   CONSTRAINT ck_materiais_estoque CHECK (quantidade_estoque >= 0 AND estoque_minimo >= 0)
 ) ENGINE=InnoDB;
+
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('materiais', 'atualizado_por',
+  'ALTER TABLE materiais ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_materiais_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
+CALL sp_migrar_coluna('materiais', 'excluido_em',
+  'ALTER TABLE materiais ADD COLUMN excluido_em DATETIME NULL AFTER atualizado_em',
+  NULL);
 
 INSERT INTO materiais (id, nome, unidade, preco_unitario, quantidade_estoque, estoque_minimo) VALUES
   (1,  'Papel sulfite A4 75g',         'resma',    28.90,  24,  10),
@@ -80,14 +134,18 @@ INSERT INTO materiais (id, nome, unidade, preco_unitario, quantidade_estoque, es
   (13, 'Capa PVC transparente A4',     'un',       0.90,   220, 100),
   (14, 'Ilhós metálico 10mm',          'un',       0.35,   400, 150);
 
--- Itens abaixo do estoque mínimo
+-- Itens abaixo do estoque mínimo (sem os materiais apagados)
 CREATE OR REPLACE VIEW vw_materiais_em_falta AS
 SELECT id, nome, unidade, quantidade_estoque, estoque_minimo
 FROM materiais
-WHERE quantidade_estoque < estoque_minimo;
+WHERE quantidade_estoque < estoque_minimo
+  AND excluido_em IS NULL;
 
 -- =============================================================================
 -- MazFlow · 03 · Lançamentos (entradas e saídas do caixa)
+--
+-- Exclusão lógica (RN10): "apagar" um lançamento só preenche `excluido_em`.
+-- Toda consulta, view e relatório deve filtrar `excluido_em IS NULL`.
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS lancamentos (
@@ -99,11 +157,22 @@ CREATE TABLE IF NOT EXISTS lancamentos (
   valor      DECIMAL(12,2)  NOT NULL,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  excluido_em         DATETIME       NULL COMMENT 'exclusão lógica: preenchido = apagado',
   PRIMARY KEY (id),
   KEY ix_lancamentos_data (data),
+  CONSTRAINT fk_lancamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_lancamentos_valor CHECK (valor > 0)
 ) ENGINE=InnoDB;
+
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('lancamentos', 'atualizado_por',
+  'ALTER TABLE lancamentos ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_lancamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
+CALL sp_migrar_coluna('lancamentos', 'excluido_em',
+  'ALTER TABLE lancamentos ADD COLUMN excluido_em DATETIME NULL AFTER atualizado_em',
+  NULL);
 
 INSERT INTO lancamentos (id, data, descricao, categoria, tipo, valor) VALUES
   (1,  CURDATE(),                     'Banner 3x1m em lona — Padaria Pão Nosso',     'Comunicação visual', 'entrada', 420.00),
@@ -120,6 +189,17 @@ INSERT INTO lancamentos (id, data, descricao, categoria, tipo, valor) VALUES
 -- =============================================================================
 -- MazFlow · 04 · Contas fixas (ao pagar, gera um lançamento de saída)
 -- Depende de: 03_lancamentos.sql
+--
+-- Conta recorrente (RF04.4): ao pagar uma conta com `recorrente = 1`, o
+-- servidor cria a do mês seguinte (mesmo nome, valor e dia de vencimento; se o
+-- mês não tiver o dia, usa o último dia do mês), se ela ainda não existir.
+--
+-- Contas fixas continuam com exclusão FÍSICA (o registro sai da tabela); o que
+-- foi apagado fica guardado na tabela `auditoria`. O lançamento de uma conta
+-- paga, esse sim, só é marcado como excluído.
+--
+-- A view vw_contas_a_vencer fica em 09_configuracoes.sql, porque usa os dias
+-- de alerta configurados pelo administrador.
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS contas_fixas (
@@ -128,38 +208,46 @@ CREATE TABLE IF NOT EXISTS contas_fixas (
   valor          DECIMAL(12,2)  NOT NULL,
   vencimento     DATE           NOT NULL,
   status         ENUM('pendente','pago') NOT NULL DEFAULT 'pendente',
+  recorrente     TINYINT(1)     NOT NULL DEFAULT 1 COMMENT '1 = ao pagar, cria a do mês seguinte',
   lancamento_id  INT UNSIGNED   NULL,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   KEY ix_contas_fixas_vencimento (vencimento),
   CONSTRAINT fk_contas_fixas_lancamento FOREIGN KEY (lancamento_id)
     REFERENCES lancamentos (id) ON DELETE SET NULL,
+  CONSTRAINT fk_contas_fixas_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_contas_fixas_valor CHECK (valor > 0)
 ) ENGINE=InnoDB;
 
-INSERT INTO contas_fixas (id, nome, valor, vencimento, status, lancamento_id) VALUES
-  (1, 'Aluguel da gráfica',       3200.00, CURDATE() + INTERVAL 3 DAY,  'pendente', NULL),
-  (2, 'Energia elétrica',         680.00,  CURDATE() + INTERVAL 1 DAY,  'pendente', NULL),
-  (3, 'Internet fibra 500MB',     189.90,  CURDATE() + INTERVAL 8 DAY,  'pendente', NULL),
-  (4, 'Água',                     95.00,   CURDATE() + INTERVAL 12 DAY, 'pendente', NULL),
-  (5, 'Manutenção da plotter',    350.00,  CURDATE() - INTERVAL 2 DAY,  'pendente', NULL),
-  (6, 'Contador',                 520.00,  CURDATE() - INTERVAL 6 DAY,  'pago',     NULL),
-  (7, 'Licença CorelDRAW + RIP',  189.00,  CURDATE() - INTERVAL 9 DAY,  'pago',     NULL);
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('contas_fixas', 'recorrente',
+  'ALTER TABLE contas_fixas ADD COLUMN recorrente TINYINT(1) NOT NULL DEFAULT 1 AFTER status',
+  NULL);
+CALL sp_migrar_coluna('contas_fixas', 'atualizado_por',
+  'ALTER TABLE contas_fixas ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_contas_fixas_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
 
--- Contas pendentes e a situação de cada uma
-CREATE OR REPLACE VIEW vw_contas_a_vencer AS
-SELECT id, nome, valor, vencimento, DATEDIFF(vencimento, CURDATE()) AS dias_restantes,
-       CASE WHEN vencimento < CURDATE() THEN 'vencida'
-            WHEN vencimento <= CURDATE() + INTERVAL 3 DAY THEN 'vence em breve'
-            ELSE 'em dia' END AS situacao
-FROM contas_fixas
-WHERE status = 'pendente';
+INSERT INTO contas_fixas (id, nome, valor, vencimento, status, recorrente, lancamento_id) VALUES
+  (1, 'Aluguel da gráfica',       3200.00, CURDATE() + INTERVAL 3 DAY,  'pendente', 1, NULL),
+  (2, 'Energia elétrica',         680.00,  CURDATE() + INTERVAL 1 DAY,  'pendente', 1, NULL),
+  (3, 'Internet fibra 500MB',     189.90,  CURDATE() + INTERVAL 8 DAY,  'pendente', 1, NULL),
+  (4, 'Água',                     95.00,   CURDATE() + INTERVAL 12 DAY, 'pendente', 1, NULL),
+  (5, 'Manutenção da plotter',    350.00,  CURDATE() - INTERVAL 2 DAY,  'pendente', 0, NULL),
+  (6, 'Contador',                 520.00,  CURDATE() - INTERVAL 6 DAY,  'pago',     1, NULL),
+  (7, 'Licença CorelDRAW + RIP',  189.00,  CURDATE() - INTERVAL 9 DAY,  'pago',     1, NULL);
 
 -- =============================================================================
 -- MazFlow · 05 · Orçamentos e seus itens (materiais usados)
 -- Depende de: 02_materiais.sql
+--
+-- Histórico preservado (RN10 / RF02.5):
+--   * cada item guarda o `preco_unitario` do material NO MOMENTO em que o
+--     orçamento foi salvo. Mudar o preço do material depois não altera
+--     orçamentos antigos;
+--   * "apagar" um orçamento só preenche `excluido_em` (exclusão lógica).
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS orcamentos (
@@ -172,16 +260,20 @@ CREATE TABLE IF NOT EXISTS orcamentos (
   valor_sugerido   DECIMAL(12,2)  NOT NULL DEFAULT 0,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  excluido_em         DATETIME       NULL COMMENT 'exclusão lógica: preenchido = apagado',
   PRIMARY KEY (id),
+  CONSTRAINT fk_orcamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_orcamentos_margem CHECK (margem >= 0 AND margem <= 100)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS orcamento_itens (
-  id           INT UNSIGNED   NOT NULL AUTO_INCREMENT,
-  orcamento_id INT UNSIGNED   NOT NULL,
-  material_id  INT UNSIGNED   NOT NULL,
-  quantidade   DECIMAL(10,2)  NOT NULL,
+  id             INT UNSIGNED   NOT NULL AUTO_INCREMENT,
+  orcamento_id   INT UNSIGNED   NOT NULL,
+  material_id    INT UNSIGNED   NOT NULL,
+  quantidade     DECIMAL(10,2)  NOT NULL,
+  preco_unitario DECIMAL(10,2)  NOT NULL COMMENT 'preço do material quando o orçamento foi salvo',
   PRIMARY KEY (id),
   CONSTRAINT fk_itens_orcamento FOREIGN KEY (orcamento_id)
     REFERENCES orcamentos (id) ON DELETE CASCADE,
@@ -190,31 +282,79 @@ CREATE TABLE IF NOT EXISTS orcamento_itens (
   CONSTRAINT ck_itens_quantidade CHECK (quantidade > 0)
 ) ENGINE=InnoDB;
 
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('orcamentos', 'atualizado_por',
+  'ALTER TABLE orcamentos ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_orcamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
+CALL sp_migrar_coluna('orcamentos', 'excluido_em',
+  'ALTER TABLE orcamentos ADD COLUMN excluido_em DATETIME NULL AFTER atualizado_em',
+  NULL);
+
+-- Itens antigos (sem o preço guardado) recebem o preço atual do material,
+-- que é o melhor dado disponível. Procedure temporária: roda e é apagada.
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS sp_tmp_preco_dos_itens $$
+CREATE PROCEDURE sp_tmp_preco_dos_itens()
+  MODIFIES SQL DATA
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS
+                  WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = 'orcamento_itens'
+                    AND COLUMN_NAME = 'preco_unitario') THEN
+    ALTER TABLE orcamento_itens ADD COLUMN preco_unitario DECIMAL(10,2) NULL AFTER quantidade;
+    UPDATE orcamento_itens i
+      JOIN materiais m ON m.id = i.material_id
+       SET i.preco_unitario = m.preco_unitario;
+    ALTER TABLE orcamento_itens MODIFY preco_unitario DECIMAL(10,2) NOT NULL COMMENT 'preço do material quando o orçamento foi salvo';
+  END IF;
+END $$
+
+CALL sp_tmp_preco_dos_itens() $$
+DROP PROCEDURE IF EXISTS sp_tmp_preco_dos_itens $$
+
+DELIMITER ;
+
 INSERT INTO orcamentos (id, nome_servico, cliente, data, margem) VALUES
   (1, 'Catálogo institucional 20 páginas', 'Móveis Aurora', CURDATE() - INTERVAL 2 DAY, 45);
 
-INSERT INTO orcamento_itens (orcamento_id, material_id, quantidade) VALUES
-  (1, 3,  220),
-  (1, 11, 12),
-  (1, 12, 20),
-  (1, 13, 20);
+-- O preço de cada item é o do material no dia em que o orçamento foi feito.
+INSERT INTO orcamento_itens (orcamento_id, material_id, quantidade, preco_unitario) VALUES
+  (1, 3,  220, 0.95),
+  (1, 11, 12,  4.80),
+  (1, 12, 20,  1.85),
+  (1, 13, 20,  0.90);
 
--- Custo e valor sugerido calculados como no protótipo:
+-- Custo e valor sugerido calculados como no protótipo, com o preço guardado
+-- em cada item (não o preço atual do material):
 -- custo = soma(preço × quantidade); sugerido = custo / (1 − margem/100)
 UPDATE orcamentos o
 JOIN (
-  SELECT i.orcamento_id, SUM(m.preco_unitario * i.quantidade) AS custo
-  FROM orcamento_itens i
-  JOIN materiais m ON m.id = i.material_id
-  GROUP BY i.orcamento_id
+  SELECT orcamento_id, SUM(preco_unitario * quantidade) AS custo
+  FROM orcamento_itens
+  GROUP BY orcamento_id
 ) c ON c.orcamento_id = o.id
 SET o.custo_materiais = c.custo,
     o.valor_sugerido  = IF(o.margem >= 100, c.custo, c.custo / (1 - o.margem / 100));
 
+-- Orçamentos salvos (sem os apagados), com o custo recalculado pelos preços
+-- guardados nos itens. O nome do material aparece mesmo que ele tenha sido
+-- apagado depois.
+CREATE OR REPLACE VIEW vw_orcamentos AS
+SELECT o.id, o.nome_servico, o.cliente, o.data, o.margem,
+       ROUND(COALESCE(SUM(i.preco_unitario * i.quantidade), 0), 2) AS custo_materiais,
+       o.valor_sugerido,
+       GROUP_CONCAT(m.nome ORDER BY i.id SEPARATOR ', ') AS materiais
+FROM orcamentos o
+LEFT JOIN orcamento_itens i ON i.orcamento_id = o.id
+LEFT JOIN materiais m ON m.id = i.material_id
+WHERE o.excluido_em IS NULL
+GROUP BY o.id, o.nome_servico, o.cliente, o.data, o.margem, o.valor_sugerido;
+
 -- =============================================================================
 -- MazFlow · 06 · Fluxo de caixa (gráfico "Últimos 6 meses")
 -- Os meses anteriores ficam consolidados em `fluxo_historico`;
--- o mês atual é calculado a partir de `lancamentos`.
+-- o mês atual é calculado a partir de `lancamentos` (sem os excluídos).
 -- Depende de: 03_lancamentos.sql
 -- =============================================================================
 
@@ -242,7 +382,8 @@ SELECT DATE_FORMAT(CURDATE(), '%Y-%m-01'),
        COALESCE(SUM(CASE WHEN tipo = 'saida'   THEN valor END), 0),
        COALESCE(SUM(CASE WHEN tipo = 'entrada' THEN valor ELSE -valor END), 0)
 FROM lancamentos
-WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01');
+WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+  AND excluido_em IS NULL;
 
 -- =============================================================================
 -- MazFlow · 07 · Acesso: sessões, recuperação de senha e bloqueio de IP
@@ -257,7 +398,9 @@ WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01');
 --
 -- Contam como falha só os motivos suspeitos: senha errada, e-mail inexistente,
 -- e token de redefinição inválido. Conta pendente
--- com senha certa NÃO conta.
+-- com senha certa NÃO conta. Errar a "senha atual" ao trocar a própria senha
+-- (POST /api/auth/senha) é gravado como 'senha_incorreta' e conta igual a um
+-- login errado.
 --
 -- Um login certo zera a contagem de falhas do IP (todos da gráfica costumam sair
 -- pelo mesmo IP). Bloqueios liberados pelo dono não contam para a escala.
@@ -267,6 +410,8 @@ WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01');
 
 -- -----------------------------------------------------------------------------
 -- Sessões: o cookie leva um token aleatório; aqui fica só o SHA-256 dele.
+-- Valem no máximo 7 dias (expira_em) e caem após 30 min sem uso (RNF05):
+-- cada requisição renova `ultimo_uso_em` (no máximo 1 gravação por minuto).
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sessoes (
   id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -275,6 +420,7 @@ CREATE TABLE IF NOT EXISTS sessoes (
   ip            VARCHAR(45)     NOT NULL,
   user_agent    VARCHAR(255)    NULL,
   criado_em     DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ultimo_uso_em DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'última requisição (inatividade)',
   expira_em     DATETIME        NOT NULL,
   encerrada_em  DATETIME        NULL,
   PRIMARY KEY (id),
@@ -283,8 +429,15 @@ CREATE TABLE IF NOT EXISTS sessoes (
   CONSTRAINT fk_sessoes_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios (id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- Bancos criados antes da Fase 3 ganham a coluna nova (não apaga nada).
+CALL sp_migrar_coluna('sessoes', 'ultimo_uso_em',
+  'ALTER TABLE sessoes ADD COLUMN ultimo_uso_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP AFTER criado_em',
+  NULL);
+
 -- -----------------------------------------------------------------------------
--- Recuperação de senha: link de uso único, válido por 30 minutos.
+-- Recuperação de senha: link de uso único, válido por 30 minutos ("esqueci a
+-- senha"). Os links enviados pelo administrador (conta nova ou "redefinir
+-- senha" na tela de usuários) usam a mesma tabela e valem 24 horas.
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS redefinicoes_senha (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -491,7 +644,8 @@ CREATE PROCEDURE sp_limpar_registros()
   MODIFIES SQL DATA
 BEGIN
   DELETE FROM tentativas_login   WHERE criado_em < NOW() - INTERVAL 30 DAY;
-  DELETE FROM sessoes            WHERE expira_em < NOW() - INTERVAL 30 DAY;
+  DELETE FROM sessoes            WHERE expira_em < NOW() - INTERVAL 30 DAY
+                                    OR ultimo_uso_em < NOW() - INTERVAL 1 DAY;
   DELETE FROM redefinicoes_senha WHERE expira_em < NOW() - INTERVAL 30 DAY;
 END $$
 
@@ -521,3 +675,38 @@ CREATE TABLE IF NOT EXISTS auditoria (
   KEY ix_auditoria_entidade (entidade, entidade_id),
   CONSTRAINT fk_auditoria_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
+
+-- =============================================================================
+-- MazFlow · 09 · Configurações do sistema
+--
+-- Pares chave/valor que o administrador ajusta pela tela (PUT /api/admin/config).
+-- Chaves usadas hoje:
+--   dias_alerta  quantos dias antes do vencimento a conta aparece como
+--                "vence em breve" (RF05.1). Inteiro de 1 a 30; padrão 3.
+--
+-- Sem linha gravada, o servidor usa o padrão (o db:migrar não insere dados).
+-- Depende de: 01_usuarios.sql, 04_contas_fixas.sql
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS configuracoes (
+  chave           VARCHAR(40)   NOT NULL,
+  valor           VARCHAR(200)  NOT NULL,
+  atualizado_por  INT UNSIGNED  NULL COMMENT 'quem mudou por último (usuarios.id)',
+  atualizado_em   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (chave),
+  CONSTRAINT fk_configuracoes_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO configuracoes (chave, valor) VALUES ('dias_alerta', '3');
+
+-- Contas pendentes e a situação de cada uma ("vence em breve" usa os dias de
+-- alerta configurados; sem configuração, 3 dias).
+CREATE OR REPLACE VIEW vw_contas_a_vencer AS
+SELECT c.id, c.nome, c.valor, c.vencimento, DATEDIFF(c.vencimento, CURDATE()) AS dias_restantes,
+       CASE WHEN c.vencimento < CURDATE() THEN 'vencida'
+            WHEN c.vencimento <= CURDATE() + INTERVAL COALESCE(
+                   (SELECT CAST(valor AS UNSIGNED) FROM configuracoes WHERE chave = 'dias_alerta'), 3) DAY
+              THEN 'vence em breve'
+            ELSE 'em dia' END AS situacao
+FROM contas_fixas c
+WHERE c.status = 'pendente';

@@ -31,7 +31,7 @@ export async function prepararAmbiente() {
   async function limpar() {
     await banco.consulta("SET FOREIGN_KEY_CHECKS = 0");
     for (const t of [
-      "auditoria", "orcamento_itens", "orcamentos", "contas_fixas", "lancamentos", "materiais", "fluxo_historico",
+      "auditoria", "configuracoes", "orcamento_itens", "orcamentos", "contas_fixas", "lancamentos", "materiais", "fluxo_historico",
       "sessoes", "redefinicoes_senha", "tentativas_login", "bloqueios_ip", "usuarios"
     ]) {
       await banco.consulta(`TRUNCATE TABLE ${t}`);

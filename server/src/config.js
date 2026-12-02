@@ -44,8 +44,10 @@ export function carregarConfig(sobrescrever = {}) {
       pass: texto("SMTP_PASS", ""),
       from: texto("EMAIL_FROM", "MazFlow <nao-responda@localhost>")
     },
-    sessaoDias: 7,
-    redefinicaoMinutos: 30,
+    sessaoDias: 7,                 // validade máxima da sessão
+    sessaoInatividadeMinutos: 30,  // RNF05: sessão parada por mais tempo que isso cai
+    redefinicaoMinutos: 30,        // link de "esqueci a senha"
+    linkAdministradorHoras: 24,    // link enviado pelo administrador (conta nova / redefinir)
     ...sobrescrever
   };
 

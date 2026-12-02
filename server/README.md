@@ -21,6 +21,10 @@ como demonstração, com dados de exemplo no navegador.
 | Cadastro de estranhos | Conta nova fica **pendente** até um administrador aprovar |
 | Descobrir quem tem conta | "Esqueci a senha" e cadastro respondem igual para e-mails existentes e inexistentes |
 | Sessão roubada por script | Cookie `httpOnly`, `SameSite=Lax` e `Secure` (produção) |
+| Computador esquecido aberto | Sessão cai após **30 min sem uso** (além do limite de 7 dias); a sessão parada é apagada do banco e a API responde `401 sessao_expirada` |
+| Funcionário mexendo onde não deve | Permissões conferidas no servidor a cada pedido: funcionário só registra lançamentos e orçamentos e lê os dados; editar/apagar, contas fixas, materiais, usuários e configurações são do administrador (`403 sem_permissao`). Contas fixas e histórico do fluxo nem são enviados ao funcionário |
+| Chutar a senha atual numa sessão aberta | Errar a "senha atual" ao trocar a senha conta como login errado para o bloqueio do IP |
+| Apagar para esconder um erro | Lançamentos, materiais e orçamentos não somem do banco (exclusão lógica); a auditoria guarda quem apagou |
 | Outro site enviando pedidos | Exige JSON e confere o cabeçalho `Origin` |
 | Página dentro de outro site | `X-Frame-Options: DENY` e CSP `frame-ancestors 'none'` |
 | Celular perdido/roubado | Dados financeiros não ficam salvos no aparelho; o dono tira o acesso e a sessão cai na hora |
@@ -47,7 +51,9 @@ no terminal.
 
 Primeiro acesso: abra o sistema, clique em **Criar conta** e use o e-mail de
 `DONO_EMAIL`. Essa conta já entra como administrador. As próximas ficam
-aguardando a sua aprovação em **avatar → Usuários e acesso**.
+aguardando a sua aprovação em **avatar → Usuários e acesso**. O administrador
+também pode criar a conta direto por lá: a pessoa recebe um e-mail com um
+link (vale 24 h) para criar a própria senha.
 
 ## Testes
 
@@ -56,6 +62,28 @@ Usam um banco separado, `mazflow_teste` (criado sozinho):
 ```bash
 npm test
 ```
+
+- `test/auth.test.js` — cadastro, aprovação, login, bloqueio de IP, recuperação de senha, proteção da API.
+- `test/dados.test.js` — materiais, lançamentos, contas, orçamentos, auditoria.
+- `test/fase3.test.js` — sessão por inatividade (o teste "volta o relógio"
+  da sessão no banco), permissões do funcionário, trocar senha, contas criadas
+  pelo administrador, material duplicado, exclusão lógica, preço guardado no
+  orçamento, última alteração, conta recorrente e dias de alerta.
+
+### Atualizar um banco que já existe
+
+`npm run db:migrar` cria só o que falta e não apaga dados. Colunas novas em
+tabelas antigas entram pela procedure `sp_migrar_coluna`
+(`database/01_usuarios.sql`), que confere `information_schema` antes do
+`ALTER TABLE`. Na Fase 3 a migração acrescenta `excluido_em` e
+`atualizado_por`, `contas_fixas.recorrente` (contas existentes ficam
+recorrentes), `sessoes.ultimo_uso_em`, `orcamento_itens.preco_unitario`
+(itens antigos recebem o preço atual do material) e a tabela `configuracoes`.
+
+Rode a migração com o mesmo usuário MySQL que criou as procedures: o MySQL
+só deixa recriar uma procedure/view de outro dono com o privilégio
+`SYSTEM_USER`. Se o banco foi carregado como `root` (ex.: pelo Workbench) e o
+servidor usa outro usuário, rode o `db:migrar` uma vez como `root`.
 
 ## Publicar (exemplo com Railway)
 
@@ -101,6 +129,10 @@ npm run liberar-ip -- 200.1.2.3 # libera esse IP
 
 ## API
 
+Erros comuns: `401 sem_sessao` (sem login), `401 sessao_expirada` (30 min sem
+uso), `403 sem_permissao` (só o administrador pode), `400 validacao` (campo
+inválido, com `campo` e `mensagem`), `404 nao_encontrado`.
+
 | Método | Caminho | Quem |
 |---|---|---|
 | GET | `/api/config` | todos |
@@ -110,19 +142,46 @@ npm run liberar-ip -- 200.1.2.3 # libera esse IP
 | POST | `/api/auth/sair` | logado |
 | POST | `/api/auth/esqueci` `{email}` | todos |
 | POST | `/api/auth/redefinir` `{token,senha}` | todos |
+| POST | `/api/auth/senha` `{senhaAtual,novaSenha}` → `{mensagem}`; `400 senha_atual` · `400 senha_fraca` | logado |
 | GET | `/api/admin/usuarios` | administrador |
+| POST | `/api/admin/usuarios` `{nome,email,papel}` → `201 {usuario,mensagem}`; `409 email_existente` | administrador |
 | POST | `/api/admin/usuarios/:id/aprovar` `{papel}` | administrador |
+| POST | `/api/admin/usuarios/:id/papel` `{papel}` (conta ativa); `400 ultimo_admin` | administrador |
+| POST | `/api/admin/usuarios/:id/redefinir-senha` → link de 24 h e derruba as sessões | administrador |
 | POST | `/api/admin/usuarios/:id/recusar` | administrador |
 | POST | `/api/admin/usuarios/:id/desativar` | administrador |
 | GET | `/api/admin/bloqueios` | administrador |
 | POST | `/api/admin/bloqueios/liberar` `{ip}` | administrador |
-| GET | `/api/dados` | logado |
-| POST · PUT · DELETE | `/api/materiais[/:id]` | administrador |
-| POST · PUT · DELETE | `/api/lancamentos[/:id]` | logado |
-| POST · DELETE | `/api/contas[/:id]` | logado |
-| POST | `/api/contas/:id/pagar` `{data}` | logado |
-| POST | `/api/contas/:id/desfazer` | logado |
-| POST · DELETE | `/api/orcamentos[/:id]` | logado |
+| PUT | `/api/admin/config` `{diasAlerta}` (inteiro 1–30) → `{config}` | administrador |
+| GET | `/api/dados` → `{materiais,lancamentos,contasFixas,orcamentos,historicoFluxo,config}` | logado (funcionário recebe `contasFixas` e `historicoFluxo` vazios) |
+| POST · PUT · DELETE | `/api/materiais[/:id]`; nome repetido → `409 material_duplicado` | administrador |
+| POST | `/api/lancamentos` | logado |
+| PUT · DELETE | `/api/lancamentos/:id` | administrador |
+| POST · DELETE | `/api/contas[/:id]` `{nome,valor,vencimento,recorrente?}` | administrador |
+| POST | `/api/contas/:id/pagar` `{data}` → `{conta,lancamento,proxima}` | administrador |
+| POST | `/api/contas/:id/desfazer` | administrador |
+| POST | `/api/orcamentos` | logado |
+| DELETE | `/api/orcamentos/:id` | administrador |
+
+Detalhes que a página usa:
+
+- Lançamentos, materiais, contas e orçamentos trazem `atualizadoPor` (nome de
+  quem fez a última alteração, ou `null`) e `atualizadoEm` (ISO/UTC, ou `null`).
+  A criação conta como alteração: recém-criado, `atualizadoPor` é quem criou.
+- Contas trazem `status` (`pendente`/`pago`), `pago` (booleano), `recorrente`
+  e `lancamentoId`.
+- Itens de orçamento trazem `materialId`, `quantidade`, `precoUnitario` (o
+  preço guardado no dia do orçamento), `materialNome` e `unidade` — também
+  quando o material já foi apagado.
+- Apagar lançamento, material ou orçamento é exclusão lógica (`excluido_em`):
+  some da página, das views e do histórico, mas fica no banco. Contas fixas
+  são apagadas de verdade (a auditoria guarda o registro). Material usado em
+  orçamento pode ser apagado: o orçamento continua com o nome dele.
+- Pagar conta recorrente cria a do mês seguinte (mesmo nome e valor; mesmo
+  dia, ou o último dia do mês se ele for menor), se ainda não houver conta com
+  o mesmo nome no mês seguinte; vem em `proxima` (ou `null`). **Desfazer o
+  pagamento não apaga a próxima** — se ela não for mais necessária, o
+  administrador apaga à mão.
 
 ## Backup
 

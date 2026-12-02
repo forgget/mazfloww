@@ -12,6 +12,7 @@
 --   06_fluxo_caixa.sql   histórico e gráfico de 6 meses (usa lançamentos)
 --   07_acesso.sql        sessões, recuperação de senha e bloqueio de IP
 --   08_auditoria.sql     registro de quem alterou o quê
+--   09_configuracoes.sql configurações (dias de alerta das contas)
 --
 -- As datas são relativas ao dia em que os scripts rodam (CURDATE()),
 -- igual ao protótipo, que sempre usa "hoje" de quem abre.

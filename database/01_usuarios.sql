@@ -28,3 +28,42 @@ CREATE TABLE IF NOT EXISTS usuarios (
   KEY ix_usuarios_status (status),
   CONSTRAINT fk_usuarios_aprovador FOREIGN KEY (aprovado_por) REFERENCES usuarios (id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
+
+-- -----------------------------------------------------------------------------
+-- Ferramenta de migração (usada pelos arquivos 02 a 09).
+--
+-- O MySQL 8 não tem "ADD COLUMN IF NOT EXISTS". Esta procedure confere em
+-- information_schema se a coluna já existe; se não existir, roda o ALTER TABLE
+-- informado e, se houver, um comando seguinte (ex.: preencher a coluna nova).
+-- Assim "npm run db:migrar" atualiza bancos antigos sem apagar nada e pode
+-- rodar quantas vezes quiser.
+-- -----------------------------------------------------------------------------
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS sp_migrar_coluna $$
+CREATE PROCEDURE sp_migrar_coluna(
+  IN p_tabela    VARCHAR(64),
+  IN p_coluna    VARCHAR(64),
+  IN p_alteracao TEXT,
+  IN p_depois    TEXT
+)
+  MODIFIES SQL DATA
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS
+                  WHERE TABLE_SCHEMA = DATABASE()
+                    AND TABLE_NAME = p_tabela
+                    AND COLUMN_NAME = p_coluna) THEN
+    SET @mz_sql = p_alteracao;
+    PREPARE mz_cmd FROM @mz_sql;
+    EXECUTE mz_cmd;
+    DEALLOCATE PREPARE mz_cmd;
+    IF p_depois IS NOT NULL THEN
+      SET @mz_sql = p_depois;
+      PREPARE mz_cmd FROM @mz_sql;
+      EXECUTE mz_cmd;
+      DEALLOCATE PREPARE mz_cmd;
+    END IF;
+  END IF;
+END $$
+
+DELIMITER ;

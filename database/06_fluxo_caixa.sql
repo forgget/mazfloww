@@ -1,7 +1,7 @@
 -- =============================================================================
 -- MazFlow · 06 · Fluxo de caixa (gráfico "Últimos 6 meses")
 -- Os meses anteriores ficam consolidados em `fluxo_historico`;
--- o mês atual é calculado a partir de `lancamentos`.
+-- o mês atual é calculado a partir de `lancamentos` (sem os excluídos).
 -- Depende de: 03_lancamentos.sql
 -- =============================================================================
 USE mazflow;
@@ -30,4 +30,5 @@ SELECT DATE_FORMAT(CURDATE(), '%Y-%m-01'),
        COALESCE(SUM(CASE WHEN tipo = 'saida'   THEN valor END), 0),
        COALESCE(SUM(CASE WHEN tipo = 'entrada' THEN valor ELSE -valor END), 0)
 FROM lancamentos
-WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01');
+WHERE data >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+  AND excluido_em IS NULL;

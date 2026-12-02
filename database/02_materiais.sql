@@ -1,5 +1,9 @@
 -- =============================================================================
 -- MazFlow · 02 · Materiais (estoque)
+--
+-- Exclusão lógica (RN10): "apagar" um material só preenche `excluido_em`.
+-- Ele some das telas, mas continua no banco para os orçamentos antigos
+-- mostrarem o nome dele.
 -- =============================================================================
 USE mazflow;
 
@@ -12,11 +16,22 @@ CREATE TABLE IF NOT EXISTS materiais (
   estoque_minimo      DECIMAL(10,2)  NOT NULL DEFAULT 0,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  excluido_em         DATETIME       NULL COMMENT 'exclusão lógica: preenchido = apagado',
   PRIMARY KEY (id),
+  CONSTRAINT fk_materiais_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_materiais_preco   CHECK (preco_unitario >= 0),
   CONSTRAINT ck_materiais_estoque CHECK (quantidade_estoque >= 0 AND estoque_minimo >= 0)
 ) ENGINE=InnoDB;
+
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('materiais', 'atualizado_por',
+  'ALTER TABLE materiais ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_materiais_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
+CALL sp_migrar_coluna('materiais', 'excluido_em',
+  'ALTER TABLE materiais ADD COLUMN excluido_em DATETIME NULL AFTER atualizado_em',
+  NULL);
 
 INSERT INTO materiais (id, nome, unidade, preco_unitario, quantidade_estoque, estoque_minimo) VALUES
   (1,  'Papel sulfite A4 75g',         'resma',    28.90,  24,  10),
@@ -34,8 +49,9 @@ INSERT INTO materiais (id, nome, unidade, preco_unitario, quantidade_estoque, es
   (13, 'Capa PVC transparente A4',     'un',       0.90,   220, 100),
   (14, 'Ilhós metálico 10mm',          'un',       0.35,   400, 150);
 
--- Itens abaixo do estoque mínimo
+-- Itens abaixo do estoque mínimo (sem os materiais apagados)
 CREATE OR REPLACE VIEW vw_materiais_em_falta AS
 SELECT id, nome, unidade, quantidade_estoque, estoque_minimo
 FROM materiais
-WHERE quantidade_estoque < estoque_minimo;
+WHERE quantidade_estoque < estoque_minimo
+  AND excluido_em IS NULL;

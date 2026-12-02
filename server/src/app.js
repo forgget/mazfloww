@@ -8,6 +8,7 @@ import { criarEmail } from "./email.js";
 import { rotasAuth } from "./rotas/auth.js";
 import { rotasAdmin } from "./rotas/admin.js";
 import { rotasDados } from "./rotas/dados.js";
+import { exigirLogin, exigirAdmin } from "./permissoes.js";
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const PASTA_PAGINA = path.resolve(AQUI, "..", "..", "demo");
@@ -74,10 +75,15 @@ export function criarApp({ config, banco, email = criarEmail(config) }) {
     } catch (e) { next(e); }
   });
 
-  // Carrega quem está logado (se houver).
+  // Carrega quem está logado (se houver). Sessão parada por mais de 30 min
+  // é apagada e o cookie limpo; as rotas que exigem login respondem
+  // "sessao_expirada" (veja exigirLogin).
   api.use(async (req, res, next) => {
     try {
-      req.usuario = await acesso.usuarioDaSessao(req);
+      const { usuario, expirada } = await acesso.carregarSessao(req);
+      req.usuario = usuario;
+      req.sessaoExpirada = expirada;
+      if (expirada) acesso.limparCookie(res);
       next();
     } catch (e) { next(e); }
   });
@@ -89,17 +95,10 @@ export function criarApp({ config, banco, email = criarEmail(config) }) {
   // Express 5 repassa erros de funções async ao tratador de erros.
   api.use("/auth", rotasAuth({ banco, config, acesso, email }));
 
-  api.use("/admin", (req, res, next) => {
-    if (!req.usuario) return res.status(401).json({ erro: "sem_sessao", mensagem: "Entre novamente." });
-    if (req.usuario.papel !== "administrador") return res.status(403).json({ erro: "proibido", mensagem: "Só administradores podem fazer isso." });
-    next();
-  }, rotasAdmin({ banco, acesso, email }));
+  api.use("/admin", exigirLogin, exigirAdmin, rotasAdmin({ banco, config, acesso, email }));
 
   // Dados da gráfica: só para quem está logado.
-  api.use((req, res, next) => {
-    if (!req.usuario) return res.status(401).json({ erro: "sem_sessao", mensagem: "Entre novamente." });
-    next();
-  }, rotasDados({ banco }));
+  api.use(exigirLogin, rotasDados({ banco }));
 
   api.use((req, res) => res.status(404).json({ erro: "nao_encontrado" }));
 

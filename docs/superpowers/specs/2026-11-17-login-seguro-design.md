@@ -162,3 +162,26 @@ sessão, consultas parametrizadas, HTTPS, nada salvo no aparelho, senhas e
 tokens só como hash, bloqueio de IP, auditoria. Criptografar campo a campo no
 banco não foi adotado: a chave ficaria no mesmo servidor que a senha do banco,
 então não protege contra quem invade o servidor, e impede somas no SQL.
+
+---
+
+# Fase 3 — Requisitos restantes
+
+Data: 2026-12-02 · Status: implementado no servidor (`server/`, `database/`).
+
+| Requisito | Decisão |
+|---|---|
+| RNF05 — inatividade | Sessão cai após 30 min sem uso (`sessoes.ultimo_uso_em`, renovado no máx. 1x/min) além do limite de 7 dias. Sessão parada é apagada e a API responde `401 sessao_expirada`. |
+| RN08 / RF09 — permissões | Funcionário: lê, registra lançamentos e salva orçamentos. Administrador: editar/apagar lançamentos, contas fixas (criar, apagar, pagar, desfazer), apagar orçamentos, materiais, usuários, configurações. Recusa: `403 sem_permissao`. Funcionário recebe `contasFixas` e `historicoFluxo` vazios em `/api/dados`. |
+| RF11.5 — trocar senha | `POST /api/auth/senha`. Senha atual errada → `400 senha_atual` (não 401) e conta para o bloqueio do IP como login errado (`sp_registrar_tentativa`, motivo `senha_incorreta`). Sucesso encerra as outras sessões. |
+| RF11.3 — contas pelo administrador | Criar conta já ativa, sem senha utilizável, com link de 24 h por e-mail (mesma tabela `redefinicoes_senha`); mandar link de nova senha (derruba as sessões); mudar papel (`/papel`, protege o último administrador). |
+| RF02.2 — material duplicado | Nome igual (sem diferenciar maiúsculas e espaços das pontas; acentos contam), ignorando excluídos → `409 material_duplicado`. |
+| RN10 / RF02.5 — histórico | Exclusão lógica (`excluido_em`) em lançamentos, materiais e orçamentos; contas fixas seguem com exclusão física (registro na auditoria). Cada item de orçamento guarda o preço do dia (`orcamento_itens.preco_unitario`). Material usado em orçamento pode ser apagado; o orçamento mantém o nome. |
+| RF09.4 — última alteração | `atualizado_por` + `atualizado_em` em lançamentos, materiais, contas e orçamentos; a API devolve `atualizadoPor` (nome) e `atualizadoEm` (ISO). |
+| RF04.4 — conta recorrente | `contas_fixas.recorrente` (padrão 1). Pagar cria a do mês seguinte na mesma transação (último dia do mês se faltar o dia), se não houver conta com o mesmo nome no mês. Desfazer o pagamento não apaga a próxima. |
+| RF05.1 — dias de alerta | Tabela `configuracoes` (`dias_alerta`, padrão 3, 1–30). `PUT /api/admin/config`; `/api/dados` traz `config.diasAlerta`; a view `vw_contas_a_vencer` usa o valor. |
+
+Migração: `npm run db:migrar` continua idempotente; colunas novas entram pela
+procedure `sp_migrar_coluna` (consulta `information_schema`), e a cópia do
+preço dos itens antigos é feita por uma procedure temporária em
+`05_orcamentos.sql`. Testes em `server/test/fase3.test.js`.

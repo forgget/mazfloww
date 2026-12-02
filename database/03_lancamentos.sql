@@ -1,5 +1,8 @@
 -- =============================================================================
 -- MazFlow · 03 · Lançamentos (entradas e saídas do caixa)
+--
+-- Exclusão lógica (RN10): "apagar" um lançamento só preenche `excluido_em`.
+-- Toda consulta, view e relatório deve filtrar `excluido_em IS NULL`.
 -- =============================================================================
 USE mazflow;
 
@@ -12,11 +15,22 @@ CREATE TABLE IF NOT EXISTS lancamentos (
   valor      DECIMAL(12,2)  NOT NULL,
   criado_por          INT UNSIGNED   NULL COMMENT 'quem cadastrou (usuarios.id)',
   criado_em           DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  atualizado_por      INT UNSIGNED   NULL COMMENT 'quem fez a última alteração (usuarios.id)',
   atualizado_em       DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  excluido_em         DATETIME       NULL COMMENT 'exclusão lógica: preenchido = apagado',
   PRIMARY KEY (id),
   KEY ix_lancamentos_data (data),
+  CONSTRAINT fk_lancamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL,
   CONSTRAINT ck_lancamentos_valor CHECK (valor > 0)
 ) ENGINE=InnoDB;
+
+-- Bancos criados antes da Fase 3 ganham as colunas novas (não apaga nada).
+CALL sp_migrar_coluna('lancamentos', 'atualizado_por',
+  'ALTER TABLE lancamentos ADD COLUMN atualizado_por INT UNSIGNED NULL AFTER criado_em, ADD CONSTRAINT fk_lancamentos_atualizador FOREIGN KEY (atualizado_por) REFERENCES usuarios (id) ON DELETE SET NULL',
+  NULL);
+CALL sp_migrar_coluna('lancamentos', 'excluido_em',
+  'ALTER TABLE lancamentos ADD COLUMN excluido_em DATETIME NULL AFTER atualizado_em',
+  NULL);
 
 INSERT INTO lancamentos (id, data, descricao, categoria, tipo, valor) VALUES
   (1,  CURDATE(),                     'Banner 3x1m em lona — Padaria Pão Nosso',     'Comunicação visual', 'entrada', 420.00),

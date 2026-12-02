@@ -74,11 +74,16 @@ export function criarAcesso({ banco, config }) {
       res.cookie(COOKIE_SESSAO, token, { ...opcoesCookie, maxAge: config.sessaoDias * 24 * 60 * 60 * 1000 });
     },
 
-    async usuarioDaSessao(req) {
+    // Lê a sessão do cookie. Devolve { usuario } (ou usuario null) e
+    // `expirada: true` quando a sessão ficou parada mais que o limite de
+    // inatividade (RNF05) — nesse caso ela é apagada na hora.
+    // O "último uso" é renovado no máximo 1 vez por minuto (poupa o banco).
+    async carregarSessao(req) {
       const token = lerCookie(req, COOKIE_SESSAO);
-      if (!token || token.length > 100) return null;
-      return banco.primeira(
-        `SELECT u.id, u.nome, u.email, u.papel, u.status, s.id AS sessao_id
+      if (!token || token.length > 100) return { usuario: null, expirada: false };
+      const linha = await banco.primeira(
+        `SELECT u.id, u.nome, u.email, u.papel, u.status, s.id AS sessao_id,
+                TIMESTAMPDIFF(SECOND, s.ultimo_uso_em, NOW()) AS parado_segundos
            FROM sessoes s
            JOIN usuarios u ON u.id = s.usuario_id
           WHERE s.token_hash = ?
@@ -87,6 +92,37 @@ export function criarAcesso({ banco, config }) {
             AND u.status = 'ativo'`,
         [hashToken(token)]
       );
+      if (!linha) return { usuario: null, expirada: false };
+      const parado = Number(linha.parado_segundos);
+      if (parado > config.sessaoInatividadeMinutos * 60) {
+        await banco.consulta("DELETE FROM sessoes WHERE id = ?", [linha.sessao_id]);
+        return { usuario: null, expirada: true };
+      }
+      if (parado >= 60) {
+        await banco.consulta(
+          "UPDATE sessoes SET ultimo_uso_em = NOW() WHERE id = ? AND ultimo_uso_em < NOW() - INTERVAL 1 MINUTE",
+          [linha.sessao_id]
+        );
+      }
+      const { parado_segundos, ...usuario } = linha; // eslint-disable-line no-unused-vars
+      return { usuario, expirada: false };
+    },
+
+    // Cria um link de uso único para a pessoa criar/trocar a senha e invalida
+    // os links anteriores dela. `exec` é o banco ou uma transação.
+    // Devolve o endereço completo (APP_URL/?redefinir=TOKEN).
+    async criarLinkDeSenha(exec, usuarioId, ip, minutos) {
+      const token = gerarToken();
+      await exec.consulta("UPDATE redefinicoes_senha SET usado_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL", [usuarioId]);
+      await exec.consulta(
+        "INSERT INTO redefinicoes_senha (usuario_id, token_hash, ip, expira_em) VALUES (?, ?, ?, NOW() + INTERVAL ? MINUTE)",
+        [usuarioId, hashToken(token), ip, Number(minutos)]
+      );
+      return `${config.appUrl}/?redefinir=${encodeURIComponent(token)}`;
+    },
+
+    limparCookie(res) {
+      res.clearCookie(COOKIE_SESSAO, opcoesCookie);
     },
 
     async encerrarSessao(req, res) {
@@ -97,8 +133,11 @@ export function criarAcesso({ banco, config }) {
       res.clearCookie(COOKIE_SESSAO, opcoesCookie);
     },
 
-    async encerrarTodasAsSessoes(usuarioId) {
-      await banco.consulta("UPDATE sessoes SET encerrada_em = NOW() WHERE usuario_id = ? AND encerrada_em IS NULL", [usuarioId]);
+    async encerrarTodasAsSessoes(usuarioId, { excetoSessaoId = null } = {}) {
+      await banco.consulta(
+        "UPDATE sessoes SET encerrada_em = NOW() WHERE usuario_id = ? AND encerrada_em IS NULL AND id <> ?",
+        [usuarioId, excetoSessaoId == null ? 0 : excetoSessaoId]
+      );
     }
   };
 }
